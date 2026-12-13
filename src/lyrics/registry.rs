@@ -57,13 +57,18 @@ impl LyricsRegistry {
   }
 
   /// Tries providers in priority order until one returns lyrics.
-  pub async fn resolve(&self, request: &LyricsRequest) -> Option<Lyrics> {
+  ///
+  /// `Ok(None)` means every provider answered and none had lyrics; an error
+  /// means at least one source could not be consulted, which the UI shows as a
+  /// load failure instead of pretending the track has no lyrics.
+  pub async fn resolve(&self, request: &LyricsRequest) -> Result<Option<Lyrics>> {
+    let mut failure: Option<anyhow::Error> = None;
     for provider in &self.providers {
       if !provider.accepts(request) {
         continue;
       }
       match provider.fetch(request).await {
-        Ok(Some(lyrics)) => return Some(lyrics),
+        Ok(Some(lyrics)) => return Ok(Some(lyrics)),
         Ok(None) => {}
         Err(error) => {
           tracing::warn!(
@@ -71,10 +76,14 @@ impl LyricsRegistry {
             %error,
             "lyrics provider failed; trying the next provider"
           );
+          failure = Some(error.context(format!("{} lyrics request failed", provider.name())));
         }
       }
     }
-    None
+    match failure {
+      Some(error) => Err(error),
+      None => Ok(None),
+    }
   }
 }
 
@@ -146,7 +155,9 @@ mod tests {
       result: Some("high"),
       fail: false,
     });
-    let lyrics = smol::block_on(registry.resolve(&request())).expect("lyrics");
+    let lyrics = smol::block_on(registry.resolve(&request()))
+      .expect("resolution")
+      .expect("lyrics");
     assert_eq!(lyrics.source(), "high");
   }
 
@@ -174,7 +185,9 @@ mod tests {
       result: Some("fallback"),
       fail: false,
     });
-    let lyrics = smol::block_on(registry.resolve(&request())).expect("fallback");
+    let lyrics = smol::block_on(registry.resolve(&request()))
+      .expect("resolution")
+      .expect("fallback");
     assert_eq!(lyrics.source(), "fallback");
   }
 
@@ -195,7 +208,23 @@ mod tests {
       result: Some("accepted"),
       fail: false,
     });
-    let lyrics = smol::block_on(registry.resolve(&request())).expect("accepted");
+    let lyrics = smol::block_on(registry.resolve(&request()))
+      .expect("resolution")
+      .expect("accepted");
     assert_eq!(lyrics.source(), "accepted");
+  }
+
+  #[test]
+  fn reports_a_failure_when_no_provider_could_be_consulted() {
+    let mut registry = LyricsRegistry::new();
+    registry.register(Mock {
+      name: "broken",
+      priority: 10,
+      accepted: true,
+      result: None,
+      fail: true,
+    });
+    let result = smol::block_on(registry.resolve(&request()));
+    assert!(result.is_err());
   }
 }

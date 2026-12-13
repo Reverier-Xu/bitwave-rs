@@ -15,8 +15,12 @@ anyhow = "1.0"
 async-channel = "2.5"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = [
+  "bmp",
+  "gif",
   "jpeg",
   "png",
+  "tiff",
+  "webp",
 ] }
 redb = "5.0"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

@@ -12,20 +12,13 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use symphonia::core::{
-  formats::{FormatOptions, TrackType, probe::Hint},
-  io::MediaSourceStream,
-  meta::{MetadataOptions, StandardTag},
-};
+use symphonia::core::meta::StandardTag;
 
 use super::store::{ScannedTrack, Store};
-
-/// Extensions the catalog considers playable. They mirror the file picker so
-/// the only difference between opening a file and scanning it is persistence.
-pub const MEDIA_EXTENSIONS: &[&str] = &[
-  "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac", "alac", "ape", "mka", "mp4", "mkv",
-  "webm", "mov", "avi",
-];
+use crate::{
+  media,
+  probe::{self, Container},
+};
 
 /// What the background scan reports while it runs.
 #[derive(Clone, Debug)]
@@ -73,6 +66,13 @@ pub fn scan_root(
       Default::default()
     }
   };
+  // Unchanged files keep their tags, but an older catalog may predate cover
+  // indexing. Probe only the artwork those records are missing.
+  let existing_keys: Vec<String> = existing
+    .values()
+    .map(|record| super::cover_key(record.album.as_deref(), Path::new(&record.path)))
+    .collect();
+  let mut covers_present = store.cover_keys_present(&existing_keys).unwrap_or_default();
 
   let total = files.len();
   let mut indexed = 0;
@@ -89,7 +89,19 @@ pub fn scan_root(
 
     let scanned = if changed {
       match scan_file(&path) {
-        Ok(track) => track,
+        Ok(track) => {
+          // Later files of the same release can share this artwork; do not
+          // probe them for a cover again in this pass.
+          if let Some(cover) = &track.cover
+            && !cover.is_empty()
+          {
+            covers_present.insert(super::cover_key(
+              track.album.as_deref(),
+              Path::new(&track.path),
+            ));
+          }
+          track
+        }
         Err(error) => {
           tracing::debug!(%error, path = %path.display(), "skipping unreadable media file");
           errors += 1;
@@ -100,6 +112,16 @@ pub fn scan_root(
       let Some(record) = existing.remove(&key) else {
         continue;
       };
+      let cover_key = super::cover_key(record.album.as_deref(), Path::new(&record.path));
+      let cover = if covers_present.contains(&cover_key) {
+        None
+      } else {
+        let cover = extract_cover(Path::new(&record.path));
+        if cover.is_some() {
+          covers_present.insert(cover_key);
+        }
+        cover
+      };
       ScannedTrack {
         path: record.path,
         title: record.title,
@@ -109,6 +131,7 @@ pub fn scan_root(
         format: record.format,
         size: record.size,
         modified_secs: record.modified_secs,
+        cover,
       }
     };
 
@@ -184,7 +207,7 @@ pub fn scan_file(path: &Path) -> Result<ScannedTrack> {
     .and_then(|extension| extension.to_str())
     .map(|extension| extension.to_ascii_lowercase());
 
-  let probe = probe_metadata(path).unwrap_or_default();
+  let (probe, cover) = probe_media(path);
   Ok(ScannedTrack {
     path: path.to_string_lossy().into_owned(),
     title: probe.title.unwrap_or(fallback_title),
@@ -194,6 +217,7 @@ pub fn scan_file(path: &Path) -> Result<ScannedTrack> {
     format,
     size: metadata.len(),
     modified_secs,
+    cover,
   })
 }
 
@@ -205,63 +229,148 @@ struct ProbedMetadata {
   duration_secs: Option<f64>,
 }
 
-fn probe_metadata(path: &Path) -> Option<ProbedMetadata> {
-  let file = fs::File::open(path).ok()?;
-  let source = MediaSourceStream::new(Box::new(file), Default::default());
-  let mut hint = Hint::new();
-  if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
-    hint.with_extension(extension);
-  }
-  let mut format = symphonia::default::get_probe()
-    .probe(
-      &hint,
-      source,
-      FormatOptions::default(),
-      MetadataOptions::default(),
-    )
-    .ok()?;
-
+/// Probes one file for tags and artwork.
+///
+/// The container is opened once: its metadata gives the tags and, from the
+/// same revision, the embedded front cover. A container without embedded
+/// artwork falls back to the album folder's sidecar image.
+fn probe_media(path: &Path) -> (ProbedMetadata, Option<Vec<u8>>) {
+  let Ok(mut container) = Container::open(path) else {
+    return (ProbedMetadata::default(), sidecar_cover(path));
+  };
+  let probe = container.probe();
   let mut metadata = ProbedMetadata::default();
-  if let Some(revision) = format.metadata().skip_to_latest() {
-    for tag in &revision.media.tags {
-      match &tag.std {
-        Some(StandardTag::TrackTitle(value)) => {
-          metadata.title = non_empty(value);
-        }
-        Some(StandardTag::Artist(value)) => {
-          metadata.artist = non_empty(value);
-        }
-        Some(StandardTag::Album(value)) => {
-          metadata.album = non_empty(value);
-        }
-        _ => {}
+  for tag in &probe.tags {
+    match &tag.std {
+      Some(StandardTag::TrackTitle(value)) => {
+        metadata.title = media::non_empty(Some(value));
       }
+      Some(StandardTag::Artist(value)) => {
+        metadata.artist = media::non_empty(Some(value));
+      }
+      Some(StandardTag::Album(value)) => {
+        metadata.album = media::non_empty(Some(value));
+      }
+      _ => {}
     }
   }
-
-  let track = format
-    .default_track(TrackType::Audio)
-    .or_else(|| format.default_track(TrackType::Video));
-  if let Some(track) = track
-    && let (Some(time_base), Some(duration)) = (track.time_base, track.duration)
-    && let Some(duration) = time_base.calc_duration(duration)
-  {
-    let seconds = duration.as_secs_f64();
-    if seconds.is_finite() && seconds > 0.0 {
-      metadata.duration_secs = Some(seconds);
-    }
-  }
-
-  Some(metadata)
+  metadata.duration_secs = probe.duration.map(|duration| duration.as_secs_f64());
+  let cover = container.cover().or_else(|| sidecar_cover(path));
+  (metadata, cover)
 }
 
-fn non_empty(value: &str) -> Option<String> {
-  let value = value.trim();
-  if value.is_empty() {
-    None
-  } else {
-    Some(value.to_owned())
+/// Reads the artwork for `path` without re-probing tags. Embedded artwork wins
+/// over a folder image.
+pub(crate) fn extract_cover(path: &Path) -> Option<Vec<u8>> {
+  let embedded = Container::open(path)
+    .ok()
+    .and_then(|mut container| container.cover());
+  embedded.or_else(|| sidecar_cover(path))
+}
+
+/// Recognized front-cover stems, in preference order. Compared after
+/// normalization to lowercase alphanumerics, so `AlbumArt`, `album_art`, and
+/// `ALBUM-ART` all match the same entry.
+const FRONT_COVER_STEMS: &[&str] = &[
+  "cover",
+  "folder",
+  "front",
+  "albumart",
+  "coverart",
+  "albumartwork",
+  "artwork",
+  "album",
+  "coverfront",
+  "thumb",
+  "thumbnail",
+  "disc",
+  "cd",
+  "poster",
+  "art",
+];
+const SIDECAR_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"];
+/// Covers larger than this are treated as unrelated artwork.
+const MAX_COVER_BYTES: u64 = 8 * 1024 * 1024;
+/// How many parent folders are checked for a shared cover. One level covers
+/// the common `Artist/Album/CD1` layout without reaching an unrelated folder.
+const PARENT_COVER_DEPTH: usize = 1;
+
+/// Finds album artwork next to the media file.
+///
+/// The file's own folder wins; a parent folder is checked once so a
+/// multi-disc release can share one cover. Only front-cover names are
+/// accepted, which keeps a `back.jpg` or a booklet scan from becoming the
+/// card image.
+fn sidecar_cover(path: &Path) -> Option<Vec<u8>> {
+  let mut directory = path.parent()?;
+  for _ in 0..=PARENT_COVER_DEPTH {
+    if let Some(bytes) = sidecar_in(directory) {
+      return Some(bytes);
+    }
+    let Some(parent) = directory.parent() else {
+      break;
+    };
+    directory = parent;
   }
+  None
+}
+
+fn sidecar_in(directory: &Path) -> Option<Vec<u8>> {
+  let directory_stem = directory
+    .file_name()
+    .and_then(|name| name.to_str())
+    .map(normalize_stem)
+    .unwrap_or_default();
+  let mut candidates: Vec<(usize, usize, PathBuf)> = Vec::new();
+  for entry in fs::read_dir(directory).ok()?.flatten() {
+    let candidate = entry.path();
+    let Some(extension) = candidate
+      .extension()
+      .and_then(|extension| extension.to_str())
+    else {
+      continue;
+    };
+    let Some(extension_rank) = SIDECAR_EXTENSIONS
+      .iter()
+      .position(|known| extension.eq_ignore_ascii_case(known))
+    else {
+      continue;
+    };
+    let Some(stem) = candidate.file_stem().and_then(|stem| stem.to_str()) else {
+      continue;
+    };
+    let stem = normalize_stem(stem);
+    let rank = FRONT_COVER_STEMS
+      .iter()
+      .position(|known| *known == stem)
+      .or_else(|| {
+        (!directory_stem.is_empty() && stem == directory_stem).then_some(FRONT_COVER_STEMS.len())
+      });
+    let Some(rank) = rank else {
+      continue;
+    };
+    candidates.push((rank, extension_rank, candidate));
+  }
+  candidates.sort_by_key(|(rank, extension_rank, _)| (*rank, *extension_rank));
+  candidates
+    .into_iter()
+    .find_map(|(_, _, candidate)| read_cover_file(&candidate))
+}
+
+fn read_cover_file(path: &Path) -> Option<Vec<u8>> {
+  let metadata = fs::metadata(path).ok()?;
+  if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_COVER_BYTES {
+    return None;
+  }
+  fs::read(path).ok().filter(|bytes| !bytes.is_empty())
+}
+
+fn normalize_stem(stem: &str) -> String {
+  stem
+    .chars()
+    .flat_map(|character| character.to_lowercase())
+    .filter(|character| character.is_alphanumeric())
+    .collect()
 }
 
 fn matches_disk(record: &super::store::TrackRecord, path: &Path) -> bool {
@@ -306,7 +415,7 @@ fn collect_media_files(root: &Path) -> Result<(Vec<PathBuf>, bool)> {
       if file_type.is_dir() {
         stack.push(path);
       } else if file_type.is_file()
-        && is_media_file(&path)
+        && probe::is_media_file(&path)
         && let Ok(canonical) = fs::canonicalize(&path)
       {
         files.push(canonical);
@@ -321,17 +430,6 @@ fn collect_media_files(root: &Path) -> Result<(Vec<PathBuf>, bool)> {
 /// Resolves a user-picked folder to the form stored in the catalog.
 pub fn canonicalize_root(path: &Path) -> Result<PathBuf> {
   fs::canonicalize(path).with_context(|| format!("failed to resolve {}", path.display()))
-}
-
-pub fn is_media_file(path: &Path) -> bool {
-  path
-    .extension()
-    .and_then(|extension| extension.to_str())
-    .is_some_and(|extension| {
-      MEDIA_EXTENSIONS
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-    })
 }
 
 pub(crate) fn generation() -> u64 {
@@ -429,5 +527,31 @@ mod tests {
     assert_eq!(snapshot.tracks.len(), 1);
     assert_eq!(snapshot.tracks[0].title, "tone");
     assert_eq!(snapshot.tracks[0].duration_secs, Some(1.0));
+  }
+
+  #[test]
+  fn scan_file_indexes_a_folder_cover() {
+    let dir = TempDir::new("cover");
+    let audio = dir.0.join("tone.wav");
+    write_sine_wav(&audio);
+    std::fs::write(dir.0.join("Cover.PNG"), [9, 8, 7]).unwrap();
+
+    let track = super::scan_file(&audio).unwrap();
+    assert_eq!(track.cover, Some(vec![9, 8, 7]));
+  }
+
+  #[test]
+  fn scan_file_finds_a_shared_parent_cover() {
+    let dir = TempDir::new("parent-cover");
+    let album = dir.0.join("Album");
+    let disc = album.join("CD1");
+    std::fs::create_dir_all(&disc).unwrap();
+    let audio = disc.join("tone.wav");
+    write_sine_wav(&audio);
+    // A multi-disc layout keeps one cover at the release root.
+    std::fs::write(album.join("Album_Art.JPG"), [4, 5, 6]).unwrap();
+
+    let track = super::scan_file(&audio).unwrap();
+    assert_eq!(track.cover, Some(vec![4, 5, 6]));
   }
 }

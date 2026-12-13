@@ -21,7 +21,8 @@ use woocraft::{
 use crate::{
   i18n,
   lyrics::{Lyrics, LyricsState},
-  ui::{BOTTOM_CHROME_HEIGHT_REM, TITLEBAR_HEIGHT_REM},
+  media::non_empty,
+  ui::{title_bar_height, transport_height},
 };
 
 /// Layout inputs after the title bar and transport safe areas are removed.
@@ -78,10 +79,6 @@ pub struct PlayerPageProps {
   pub position: f64,
   pub sidebar_width: f32,
   pub scroll: ScrollHandle,
-  /// Target scroll offset for the current active line. The page only
-  /// animates toward it; the app recomputes it when the active line changes,
-  /// not on every frame.
-  pub scroll_target: f32,
 }
 
 /// Builds the audio player page. Callers only mount this when there is no
@@ -95,8 +92,8 @@ pub fn player_page(cx: &mut App, window: &mut Window, props: PlayerPageProps) ->
   let viewport = window.viewport_size();
   let page_width = (f32::from(viewport.width) / rem_size - props.sidebar_width).max(1.0);
   let page_height = f32::from(viewport.height) / rem_size;
-  let top_inset = TITLEBAR_HEIGHT_REM + Size::Large.container_gap().0 * 2.0;
-  let bottom_inset = BOTTOM_CHROME_HEIGHT_REM + Size::Large.container_gap().0 * 2.0;
+  let top_inset = title_bar_height() + Size::Large.container_gap().0 * 2.0;
+  let bottom_inset = transport_height() + Size::Large.container_gap().0 * 2.0;
   let content_height = (page_height - top_inset - bottom_inset).max(1.0);
   let layout = player_layout(page_width, content_height);
 
@@ -190,7 +187,6 @@ fn playing_state(
     &props.lyrics,
     props.position,
     &props.scroll,
-    props.scroll_target,
   );
   let metadata = || metadata_column(cx, layout, &title, &artist, &album);
 
@@ -302,7 +298,7 @@ fn cover_art(cx: &App, cover: Option<Arc<RenderImage>>, size: f32) -> AnyElement
 
 fn lyrics_panel(
   cx: &mut App, window: &mut Window, layout: PlayerLayout, state: &LyricsState, position: f64,
-  scroll: &ScrollHandle, scroll_target: f32,
+  scroll: &ScrollHandle,
 ) -> AnyElement {
   let theme = cx.theme();
   let source = state.lyrics().map(Lyrics::source).map(str::to_owned);
@@ -337,9 +333,8 @@ fn lyrics_panel(
   let body = match state {
     LyricsState::Idle | LyricsState::Empty => empty_lyrics(cx, layout),
     LyricsState::Loading => loading_lyrics(cx, layout),
-    LyricsState::Ready(lyrics) => {
-      lyrics_scroll(cx, window, layout, lyrics, position, scroll, scroll_target)
-    }
+    LyricsState::Failed(message) => failed_lyrics(cx, layout, message),
+    LyricsState::Ready(lyrics) => lyrics_scroll(cx, window, layout, lyrics, position, scroll),
   };
 
   v_flex()
@@ -360,9 +355,37 @@ fn lyrics_panel(
     .into_any_element()
 }
 
+/// The scroll body starts and ends with a spacer so the first and last line
+/// can reach the viewport centre; scroll item indices therefore include it.
+const SCROLL_SPACERS_ABOVE: usize = 1;
+
+fn scroll_row(line: usize) -> usize {
+  line + SCROLL_SPACERS_ABOVE
+}
+
+/// Share of the page content height each spacer takes in the wide layout.
+const SPACER_RATIO_WIDE: f32 = 0.4;
+/// Share taken in the stacked layout, where the cover row already spends
+/// height before the lyric panel starts.
+const SPACER_RATIO_STACKED: f32 = 0.26;
+
+/// Scroll offset that puts the given lyric line in the vertical centre of the
+/// viewport, clamped to the scrollable range.
+fn centering_offset(scroll: &ScrollHandle, line: usize) -> f32 {
+  let viewport = scroll.bounds();
+  let Some(item) = scroll.bounds_for_item(scroll_row(line)) else {
+    return 0.0;
+  };
+  if viewport.size.height <= px(0.0) || item.size.height <= px(0.0) {
+    return 0.0;
+  }
+  let max_offset = -f32::from(scroll.max_offset().y);
+  (f32::from(viewport.center().y) - f32::from(item.center().y)).clamp(max_offset, 0.0)
+}
+
 fn lyrics_scroll(
   cx: &mut App, window: &mut Window, layout: PlayerLayout, lyrics: &Lyrics, position: f64,
-  scroll: &ScrollHandle, scroll_target: f32,
+  scroll: &ScrollHandle,
 ) -> AnyElement {
   let active = lyrics.active_index(position);
   let synced = lyrics.is_synced();
@@ -371,9 +394,12 @@ fn lyrics_scroll(
   let muted = cx.theme().muted_foreground;
 
   // Animate the scroll position between lines instead of snapping the offset.
+  let target = active
+    .map(|line| centering_offset(scroll, line))
+    .unwrap_or(0.0);
   let offset = transition(
     ("bitwave-lyrics", "offset"),
-    scroll_target,
+    target,
     Transition::new(Duration::from_millis(420))
       .easing(Easing::Custom(Rc::new(super::ease_out_expo))),
     window,
@@ -454,13 +480,12 @@ fn lyrics_scroll(
     .collect::<Vec<_>>();
 
   // Half-height spacers let the first and last lines reach the viewport
-  // centre. They shift every lyric item by one scroll child index.
+  // centre. They shift every lyric item by one scroll child index, which
+  // [`scroll_row`] accounts for.
   let spacer_height = if layout.wide {
-    layout.content_height * 0.4
+    layout.content_height * SPACER_RATIO_WIDE
   } else {
-    // The stacked layout spends height on the cover row before the lyric
-    // panel starts, so the spacers have to be proportionally smaller.
-    layout.content_height * 0.26
+    layout.content_height * SPACER_RATIO_STACKED
   };
   let spacer = || {
     div()
@@ -482,18 +507,6 @@ fn lyrics_scroll(
     .pr(rems(Size::Large.container_gap().0 * 2.0))
     .children(children)
     .into_any_element()
-}
-
-pub(crate) fn lyric_scroll_target(scroll: &ScrollHandle, index: usize) -> f32 {
-  let viewport = scroll.bounds();
-  let Some(item) = scroll.bounds_for_item(index + 1) else {
-    return 0.0;
-  };
-  if viewport.size.height <= px(0.0) || item.size.height <= px(0.0) {
-    return 0.0;
-  }
-  let max_offset = -f32::from(scroll.max_offset().y);
-  (f32::from(viewport.center().y) - f32::from(item.center().y)).clamp(max_offset, 0.0)
 }
 
 fn loading_lyrics(cx: &App, layout: PlayerLayout) -> AnyElement {
@@ -525,6 +538,65 @@ fn loading_lyrics(cx: &App, layout: PlayerLayout) -> AnyElement {
         .line_height(rems(hint_size * 1.4))
         .text_color(theme.muted_foreground)
         .child(i18n::t("lyrics.loading_hint")),
+    )
+    .into_any_element()
+}
+
+fn failed_lyrics(cx: &App, layout: PlayerLayout, message: &str) -> AnyElement {
+  let theme = cx.theme();
+  let icon_box = (layout.lyric * 2.0).clamp(2.5, 5.5);
+  let hint_size = (layout.lyric * 0.65).max(Size::Small.text_size().0);
+  let hint_width = (layout.content_width * 0.36).clamp(18.0, 46.0);
+  v_flex()
+    .size_full()
+    .items_center()
+    .justify_center()
+    .container_gap(Size::Large)
+    .child(
+      v_flex()
+        .items_center()
+        .gap(Size::Large.em(1.0))
+        .child(
+          div()
+            .size(rems(icon_box))
+            .rounded(Size::Large.container_radius())
+            .bg(theme.state.selected)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+              Icon::new(IconName::Warning)
+                .size(rems(icon_box * 0.5))
+                .text_color(theme.warning),
+            ),
+        )
+        .child(
+          div()
+            .text_size(rems(layout.lyric * 1.05))
+            .font_semibold()
+            .child(i18n::t("lyrics.failed")),
+        ),
+    )
+    .child(
+      div()
+        .max_w(rems(hint_width))
+        .text_center()
+        .text_size(rems(hint_size))
+        .line_height(rems(hint_size * 1.4))
+        .text_color(theme.muted_foreground)
+        .child(i18n::t("lyrics.failed_hint")),
+    )
+    // The provider's own message stays visible but subordinate: it explains a
+    // failure instead of leaving the user with a bare "no lyrics".
+    .child(
+      div()
+        .max_w(rems(hint_width))
+        .line_clamp(3)
+        .text_center()
+        .text_size(Size::Small.text_size())
+        .line_height(Size::Small.em(1.35))
+        .text_color(theme.muted_foreground.opacity(0.7))
+        .child(message.to_owned()),
     )
     .into_any_element()
 }
@@ -574,13 +646,6 @@ fn empty_lyrics(cx: &App, layout: PlayerLayout) -> AnyElement {
         .child(i18n::t("lyrics.empty_hint")),
     )
     .into_any_element()
-}
-
-fn non_empty(value: Option<&str>) -> Option<String> {
-  value
-    .map(str::trim)
-    .filter(|value| !value.is_empty())
-    .map(str::to_owned)
 }
 
 #[cfg(test)]

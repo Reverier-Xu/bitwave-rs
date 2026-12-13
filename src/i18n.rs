@@ -24,6 +24,11 @@ pub fn init() {
   }
 }
 
+/// The locale tags this application ships, in menu order.
+pub fn language_ids() -> impl Iterator<Item = &'static str> {
+  LOCALES.into_iter().map(|(locale, _)| locale)
+}
+
 /// Translates an application key in the active locale.
 pub fn t(key: &str) -> String {
   translate(key)

@@ -5,18 +5,17 @@
 //! [`StandardTag::Lyrics`]; the raw-key fallbacks keep less common taggers
 //! working too.
 
-use std::{fs::File, path::Path};
+use std::path::Path;
 
 use anyhow::Result;
-use symphonia::core::{
-  formats::{FormatOptions, probe::Hint},
-  io::MediaSourceStream,
-  meta::{MetadataOptions, RawValue, StandardTag},
-};
+use symphonia::core::meta::{RawValue, StandardTag};
 
-use crate::lyrics::{
-  Lyrics, LyricsRequest,
-  registry::{LyricsProvider, ProviderFuture},
+use crate::{
+  lyrics::{
+    Lyrics, LyricsRequest,
+    registry::{LyricsProvider, ProviderFuture},
+  },
+  probe::Container,
 };
 
 pub struct EmbeddedLyricsProvider;
@@ -46,29 +45,10 @@ impl LyricsProvider for EmbeddedLyricsProvider {
 }
 
 fn read_embedded(path: &Path) -> Result<Option<String>> {
-  let file = File::open(path)?;
-  let source = MediaSourceStream::new(Box::new(file), Default::default());
-  let mut hint = Hint::new();
-  if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
-    hint.with_extension(extension);
-  }
-  let mut format = symphonia::default::get_probe().probe(
-    &hint,
-    source,
-    FormatOptions::default(),
-    MetadataOptions::default(),
-  )?;
-  let mut metadata = format.metadata();
-  let Some(revision) = metadata.skip_to_latest() else {
-    return Ok(None);
-  };
+  let mut container = Container::open(path)?;
+  let probe = container.probe();
 
-  for tag in revision.media.tags.iter().chain(
-    revision
-      .per_track
-      .iter()
-      .flat_map(|track| track.metadata.tags.iter()),
-  ) {
+  for tag in &probe.tags {
     if let Some(StandardTag::Lyrics(text)) = &tag.std {
       let text = text.trim();
       if !text.is_empty() {

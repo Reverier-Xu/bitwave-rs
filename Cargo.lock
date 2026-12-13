@@ -7686,9 +7686,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "woocraft"
-version = "0.10.3"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca6d929cdae1fac8031af42f1e32bb89ed593608faf0820d822e8df5c0f15d06"
+checksum = "c2df508554d257ac93de51e123c0da7314e20e8c689c07d7404667e42417a1bb"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -7730,9 +7730,9 @@ dependencies = [
 
 [[package]]
 name = "woocraft-colors"
-version = "0.10.0"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a3547ff8b7b709ad397ed67fdf1492def901459f71816267ebc15d457313d6d"
+checksum = "bcb3df8fe340856ccfbac625978e27d038b675a30c5c39f13a2d21fa7faf297d"
 
 [[package]]
 name = "writeable"

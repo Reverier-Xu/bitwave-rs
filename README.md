@@ -3,70 +3,99 @@
 A cross-platform audio and video player built with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)
 and [Woocraft](https://github.com/Reverier-Xu/woocraft).
 
-Bit Wave aims to be a fast, native desktop player with a clean media library, playback controls,
-lyrics, and hardware-accelerated video. The current build ships the window shell, redb-backed media
-library and playlists, a responsive audio player with a pluggable lyrics registry, a custom
-waveform seek bar, and mpv-backed video. The settings page is still a shell.
+Bit Wave aims to be a fast, native desktop player: a clean media library, a responsive now-playing
+page with synchronized lyrics, and hardware-accelerated video through mpv.
 
 ## Status
 
-- Application shell: the Woocraft client-side frame is split horizontally into a collapsible
-  sidebar and a player column. A full-width title bar overlays both; the player column owns the
-  mpv video surface and the transport. mpv's composition background is transparent, so an idle
-  buffer shows the themed window background and its rounded corners instead of a black rectangle.
-- Sidebar: a `16rem` navigation surface with a title-bar gap, a Media Library button, a Playlists
-  section backed by the redb catalog, and a now-playing row whose cover and two text rows switch
-  back to the Player page. New playlists open a dialog; there is no hard-coded playlist data. It
-  slides closed over 180 ms with an out-expo curve; the title-bar toggle, the menu item, or
-  `Ctrl+B` brings it back.
-- Media library: a redb catalog stores tracks, scan roots, and ordered playlist entries. Folder
-  scans and metadata probes run on the background executor with progress, and rescanning prunes
-  rows only after a complete directory walk.
-- Audio player: a responsive cover + metadata + lyrics composition. Cover size, lyric type size,
-  and gutters derive from the available rems; wide windows use two columns and narrow windows
-  stack the cover above the lyrics. Auto-scroll and active-line emphasis are animated along keyed
-  motion transitions.
-- Lyrics: a dynamically registered provider registry ordered by priority. Built-in providers
-  resolve sidecar `.lrc` files, embedded metadata, and the NetEase Cloud Music API; all file and
-  network work is asynchronous. The UI has explicit loading, empty, and ready states.
-- Video overlay: a same-sized stack over the mpv surface. The Player page stays fully transparent
-  while video is active so the native surface shows through; audio uses the player composition.
-  Library and Playlist pages are intentionally empty for now; Settings is a themed placeholder.
-- Theme: follows the system light/dark appearance at startup and when it changes; the title bar
+Early development. The pieces below work end to end.
+
+- **Shell**: Woocraft's client-side frame split into a collapsible `16rem` sidebar and a player
+  column. A full-width title bar overlays both. The sidebar slides closed over 180 ms; the title-bar
+  toggle, the title menu, or `Ctrl+B` brings it back.
+- **Sidebar**: a Media Library entry, a Playlists section backed by the redb catalog, and a
+  now-playing row whose cover and text rows switch back to the Player page. New playlists open a
+  naming dialog; playlist creation is persisted, while the selected playlist is per-session.
+- **Catalog**: redb stores tracks, scan roots, and ordered playlist entries. The scanner walks a
+  root, reuses catalog rows whose size and mtime did not change, and probes only new or changed
+  files. Rescanning prunes rows only after a complete directory walk. The Library page adds and
+  rescans folders and shows scan progress.
+- **Library page**: albums as artwork cards with hover play buttons, and every track as a dense
+  list. The view toggle switches between the album grid and the song list; the search box filters
+  titles, artists, albums, and paths. Opening an album swaps the grid for a cover hero, its
+  metadata, play / shuffle / add-to-playlist actions, and the album's tracks. Right-clicking a
+  song row or an album card opens the shared media menu: play, shuffle (albums), play next, add to
+  queue, add to an existing or a new playlist, and remove from the open playlist.
+- **Artwork**: the scanner reads the cover while it already has the container open and stores the
+  encoded bytes in the catalog, keyed by album (or by file for untagged tracks). Embedded artwork
+  covers FLAC, MP3/ID3v2, MP4/M4A, Ogg/Vorbis/Opus, APE tags, and Matroska/WebM attachments; a
+  front-cover sidecar (`cover.jpg`, `folder.png`, `AlbumArt.jpg`, or the album folder's own name)
+  is used when the file has none, including one parent folder for multi-disc releases. JPEG, PNG,
+  WebP, BMP, GIF, and TIFF decode through `image`; the decoded covers are a bounded render cache,
+  so pages never reopen media files. Albums without any artwork get a deterministic generated
+  tile instead of a blank placeholder.
+- **Playlist page**: a cover mosaic built from up to four albums, the playlist's name and running
+  time, and play / shuffle / add / rename / delete actions. The add menu offers songs from the
+  catalog through a searchable, multi-select library picker, or media files probed and indexed on
+  import. Tracks render as the same rows as the library, with the row context menu carrying the
+  remove action and the current track highlighted. Deleting a playlist asks for confirmation
+  before it cascades.
+- **Queue**: the session keeps an ordered queue independent of mpv's playlist. Play next inserts
+  right after the playing entry and add to queue appends; a file opened on its own is already a
+  one-entry queue, so extending playback never replaces what is already playing. The queue button in the
+  transport raises a full-width drawer: the transport climbs to meet the title bar, the two
+  gradient washes turn solid and merge into one surface, and the queue page fills the area directly
+  below the progress rail. The queue page reuses the library's track rows, covers, and context menu;
+  activating a row jumps within the existing queue instead of replacing it, and the row menu can
+  remove an entry by queue position. The drawer is a page stack, so the player settings page lives
+  there too.
+- **Volume**: the transport's speaker button draws a 2px level line while hovered; the wheel nudges
+  the volume in large steps and a click expands the button into a draggable slider. Clicking
+  anywhere else, including any other transport control, folds it back to the button.
+- **Player**: a responsive cover + metadata + lyrics composition. Cover size, lyric type size, and
+  gutters derive from the available rems; wide windows use two columns and narrow windows stack the
+  cover above the lyrics. Cover, metadata, and lyric state follow mpv's reports.
+- **Lyrics**: a dynamically registered provider registry ordered by priority. Built-in providers
+  resolve sidecar `.lrc` files (UTF-8/UTF-16/GB18030), embedded metadata tags, and the NetEase Cloud
+  Music API; file and network work is asynchronous. The UI has explicit loading, empty, failed,
+  and ready states, so a provider outage is not reported as "no lyrics".
+- **Waveform**: `symphonia` decodes the file once on the background executor and reduces it to one
+  normalized RMS point per second. Partial envelopes stream to the UI about every 150 ms, so the
+  waveform fills in while the rest of the file is still being analysed. Loading another file cancels
+  the running decode at its next report. If analysis fails, playback continues and the waveform
+  stays at its full-height placeholder.
+- **Transport**: a custom seekable waveform rail with queue, previous, play-pause, playback mode,
+  next, volume, and settings controls, plus a left time label that follows the drag preview.
+  Dragging shows the pending position in the warning colour and commits on release.
+- **Playback modes**: the mode button cycles through sequential loop, shuffle, single-track repeat,
+  and reverse loop. End of file follows the mode, while manual previous / next use the mode's
+  direction; single-repeat's manual buttons behave like sequential. Switching modes never reloads
+  the current media.
+- **Player settings**: a drawer page sharing the queue's header, split into audio and video
+  sections with no card chrome. Each section has an information line (track, codec, sample rate,
+  resolution, frame rate) and an aligned control area. Audio: track selection, volume with ticks,
+  speed, balance, and audio delay. Video: subtitle track selection, brightness, contrast,
+  saturation, gamma, hue, zoom, and subtitle delay / scale / position. Sliders with signed ranges
+  fill from the centre, and every value writes straight to mpv without disturbing playback.
+- **Video**: the player column owns the mpv composition surface. Album art and cover video are
+  disabled (`audio-display=no`, `cover-art-auto=no`), so audio keeps the transparent idle surface
+  and only real video tracks play. mpv's background is transparent, so the window background and
+  its rounded corners show through the letterbox.
+- **Video chrome**: while a video plays, the transport and title bar sit on a background wash that
+  fades out past the component. After five seconds without pointer or playback activity the pointer
+  chrome and the wash hide, leaving only the progress rail; the title bar hides only while the
+  sidebar is collapsed. Pointer movement, hovering either chrome area, pause, end, or any non-video
+  state restores them. The pointer hides with the chrome and comes back as soon as the mouse moves.
+- **Theme**: follows the system light/dark appearance at startup and when it changes; the title bar
   also offers a manual toggle.
-- Title bar: spans the entire window width and is always the topmost overlay. It holds the
-  application icon and title at the far left, a sidebar toggle, a title menu with **Open
-  Media**, **Toggle Sidebar**, and **Quit**, a language menu (`zh_CN`, `zh_TW`, `en_US`,
-  `ja_JP`), and a theme toggle.
-- Keyboard: `Ctrl+B` toggles the sidebar and `Ctrl+Q` quits the application.
-- Playback: album art/cover video is disabled (`audio-display=no`, `cover-art-auto=no`), so audio
-  media keeps the transparent idle surface and only real video tracks play.
-- Video letterboxing: the player stage uses `PlayerView::transparent_stage()`, so mpv's
-  transparent padding shows the window background instead of Woocraft's recessed track tone.
-- Video chrome: while a video is present, the control bar and title bar sit on a background wash
-  that extends 2rem past the component and fades from 80% `background` to transparent with a
-  cubic ease-out. The title-bar wash is a separate layer constrained to the player column, so it
-  never covers an expanded sidebar.
-- Auto-hide: after five seconds without pointer or playback activity while a video is playing,
-  the pointer, transport, and washes hide, leaving only the 2px progress rail. The title bar
-  hides only while the sidebar is collapsed. Pointer movement, hovering either chrome area,
-  pause, end, or any non-video state restores the chrome.
-- Internationalization: application strings are loaded from embedded locale tables.
-- Audio envelope: when a media file is opened, `symphonia` decodes it on the background executor
-  and produces one normalized RMS point per second. Partial envelopes are streamed to the UI about
-  every 150 ms, so the waveform fills in while the rest of the file is still being analysed.
-- Progress bar: a custom seekable waveform rail — 2.5rem tall, a 2px primary/track line at the
-  bottom, and 2px fully rounded waveform bars separated by 2px horizontal gaps with a 4px inset at
-  the top and above the rail; the first and last bars are discarded. Bars start at full height and
-  ease toward their analysed heights and span colours with per-bar, time-based out-expo
-  smoothing, so partial analysis and seek/drag transitions do not jump; the unanalysed remainder
-  stays at full height until its points arrive. A standard 2.5rem
-  container above the rail holds the current time and total time as medium flat buttons, with
-  large previous / play-pause / next controls centred between them. While dragging, the left
-  button shows the pending time directly. The unplayed track uses the foreground at 10% opacity.
-  Dragging previews the pending position in the warning colour and commits on release, mirroring
-  the slider's non-immediate contract.
-- Queue and settings pages: planned.
+- **Title bar**: application icon and title at the far left, a sidebar toggle, a title menu with
+  **Open Media**, **Toggle Sidebar**, and **Quit**, a language menu over the shipped locales, and a
+  theme toggle.
+- **Keyboard**: `Ctrl+B` toggles the sidebar, `Ctrl+Q` quits, `Space` plays or pauses,
+  `Ctrl+Left` / `Ctrl+Right` goes to the previous or next track, `Ctrl+U` opens the queue,
+  `Ctrl+M` cycles the playback mode, and `Ctrl+,` opens player settings. Transport shortcuts
+  stay out of the way while a text field has focus, so typing a space never toggles playback.
+- **Planned**: playlist reordering and general application settings.
 
 ## Requirements
 
@@ -91,21 +120,24 @@ cargo run -- --no-sidebar --media /path/to/file.mp4
 ```
 
 `--sidebar` and `--no-sidebar` choose the initial sidebar state; `--media <path>` (or one
-positional path) loads through `MediaSession::load` before the first paint.
+positional path) loads before the first paint.
 
-The window uses Woocraft's client-side decorations on Linux, so the root element is wrapped in
-`window_border()` and the window options come from `TitleBar::window_options()`. The player uses the
-composition video transport by default on Linux, which introduces three visual layers:
+## Layers
+
+Woocraft's client-side decorations wrap the root element in `window_border()`, and the window
+options come from `TitleBar::window_options()`. The player uses the composition video transport on
+Linux, which introduces three visual layers:
 
 1. **Base** — the root view: the navigation sidebar and the player stage with its `PlayerView`.
+   While mpv is idle the stage paints the themed window background.
 2. **Native** — the mpv composition surface inside the player stage, above the base layer.
-3. **Overlay** — chrome mounted through `ui::chrome` (gpui's deferred layer). The video stage
-   mounts a same-sized overlay whose `Stack` layers the transport and future panels; the
-   full-width title bar uses a higher deferred priority, so it always paints above the sidebar
-   and that overlay.
+3. **Overlay** — chrome mounted through `ui::chrome` (gpui's deferred layer). The stage mounts a
+   same-sized `Stack` whose children are the pointer-activity catcher, the page surface, and the
+   transport; the full-width title bar uses a higher deferred priority, so it always paints above
+   the sidebar and that stack.
 
-Theme changes follow the system appearance. The window background uses the active theme; mpv's own
-background is transparent, so it never paints over the rounded window corners.
+Anything that must stay visible while video plays has to live on the overlay layer; a base-layer
+sibling would be covered by the video.
 
 ## Audio analysis
 
@@ -113,10 +145,9 @@ The waveform envelope is produced by `symphonia` with its full codec/container s
 `symphonia-opus` for Opus in Ogg and Matroska/WebM. It is pure Rust with no system library.
 Decoding one file once on the background executor and reducing it to RMS per second is
 intentionally cheaper than a beat/onset stack (`aubio`) or a loudness meter (`ebur128`);
-`ffmpeg-next` would add a system FFmpeg dependency for codecs this player does not need. If
-analysis fails, playback continues and the waveform stays at its full-height placeholder.
+`ffmpeg-next` would add a system FFmpeg dependency for codecs this player does not need.
 
-Development checks:
+## Development checks
 
 ```bash
 cargo +nightly fmt --all -- --check
@@ -129,49 +160,56 @@ cargo test
 ```text
 .
 ├─ src/
-│  ├─ main.rs        # application bootstrap
-│  ├─ app.rs         # root view and layer composition
+│  ├─ main.rs        # application bootstrap and startup switches
+│  ├─ app.rs         # root view: routing, chrome state, layer composition
+│  ├─ probe.rs       # media truth source: extensions, container, tags, cover bytes
+│  ├─ assets.rs      # embedded assets and the application icon key
+│  ├─ actions.rs     # shared application actions
+│  ├─ i18n.rs        # embedded locale tables
 │  ├─ media/
-│  │  ├─ music_track.rs # asynchronous one-point-per-second audio envelope
-│  │  └─ session.rs     # player ownership and media domain state
+│  │  ├─ mod.rs          # MediaSession, playback snapshot, metadata formatting
+│  │  ├─ session.rs      # player ownership, loading, cancellable analysis
+│  │  ├─ envelope.rs     # one-point-per-second RMS envelope
+│  │  └─ artwork.rs      # embedded cover bytes to a gpui image
 │  ├─ library/
-│  │  ├─ mod.rs     # library entity, scanning and playlist operations
-│  │  ├─ scanner.rs # filesystem walk and metadata probing
-│  │  └─ store.rs   # redb catalog schema
+│  │  ├─ mod.rs      # library entity, scanning and playlist operations
+│  │  ├─ scanner.rs  # filesystem walk and metadata probing
+│  │  └─ store.rs    # redb catalog schema
 │  ├─ lyrics/
 │  │  ├─ mod.rs           # request model and built-in registration
-│  │  ├─ registry.rs      # dynamic priority-ordered provider registry
+│  │  ├─ registry.rs      # priority-ordered provider registry
 │  │  ├─ service.rs       # async fetch lifecycle and UI state
 │  │  ├─ parser.rs        # LRC parsing and translation merging
 │  │  └─ providers/       # local, embedded, and NetEase providers
-│  ├─ theme.rs       # system appearance following
-│  ├─ ui/
-│  │  ├─ mod.rs            # layer model and chrome entry point
-│  │  ├─ chrome.rs         # title bar
-│  │  ├─ sidebar.rs        # collapsible navigation and playlists
-│  │  ├─ player.rs         # responsive audio player page
-│  │  ├─ stack.rs          # same-bounds video overlay stack
-│  │  └─ music_progress.rs # custom seekable waveform progress bar
-│  └─ i18n.rs        # application locale loading
-├─ assets/
-│  └─ icons/
-│     └─ bitwave.svg # application icon
-├─ locales/
-│  ├─ en-US.toml
-│  ├─ zh-CN.toml
-│  ├─ zh-TW.toml
-│  └─ ja-JP.toml
+│  └─ ui/
+│     ├─ mod.rs            # layer model, geometry, chrome entry point
+│     ├─ chrome.rs         # title bar and chrome auto-hide state
+│     ├─ sidebar.rs        # collapsible navigation and playlists
+│     ├─ player.rs         # responsive audio player page and lyrics panel
+│     ├─ playlist_dialog.rs# playlist naming modal
+│     ├─ stack.rs          # same-bounds overlay stack
+│     ├─ gradient.rs       # eased chrome washes
+│     └─ music_progress.rs # seekable waveform progress bar
+├─ assets/icons/bitwave.svg
+├─ locales/{en-US,zh-CN,zh-TW,ja-JP}.toml
 ├─ Cargo.toml
 ├─ rustfmt.toml
 └─ taplo.toml
 ```
 
-`media` is the media domain: playback controls, media management, and the playback queue will be
-sibling modules there, operating on `MediaSession`. All load triggers — the file picker, a future
-drop target, a recent-files row, or a command-line argument — call `MediaSession::load` with a
-`MediaSource`, which starts playback and waveform analysis together. Views consume that state;
-they do not drive mpv directly. UI construction stays in `ui`, and root layer order stays in
-`app`.
+## Architecture rules
+
+- **One media truth source.** `probe.rs` owns the playable extension list, container opening, and
+  tag/duration/cover reading. The file picker and the scanner both use it, so a file the catalog
+  indexes is a file the player can open.
+- **Every load goes through `MediaSession::load`.** It starts playback and analysis together, so a
+  new trigger — the file picker, a future drop target, a command-line argument — cannot skip the
+  envelope by mistake. Views consume `MediaSession::snapshot` and its commands; they never drive mpv
+  directly.
+- **Domain code does not render.** `media`, `library`, and `lyrics` hold state and policy; `ui`
+  builds elements; `app` owns the root layer order and routing.
+- **Single sources for shared constants.** Geometry, the shipped locale list, and the application
+  icon key each live in one place and are derived everywhere else.
 
 Application translations are kept in flat TOML tables and registered with Woocraft through
 `load_locale`, so `woocraft::translate` resolves application keys and built-in component strings

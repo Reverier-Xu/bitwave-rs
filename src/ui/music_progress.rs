@@ -14,8 +14,8 @@ use std::{
 };
 
 use woocraft::{
-  ActiveTheme, Button, ButtonVariants as _, Icon, IconName, Interpolate, Sizable, Size,
-  format_time, gpui,
+  ActiveTheme, Button, ButtonVariants as _, Divider, Icon, IconName, Interpolate, Selectable as _,
+  Sizable, Size, format_time, gpui,
   gpui::{
     App, AppContext as _, BorderStyle, Bounds, Context, Corners, DragMoveEvent, Edges, ElementId,
     Empty, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -23,11 +23,14 @@ use woocraft::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
     rems, size, transparent_black,
   },
+  h_flex,
 };
 
-use crate::media::MusicTrack;
+use crate::{
+  media::{MusicTrack, PlaybackMode},
+  ui::{RAIL_PX, VolumeControlProps, volume_control},
+};
 
-const RAIL_HEIGHT_PX: f32 = 2.0;
 const BAR_WIDTH_PX: f32 = 2.0;
 const BAR_GAP_PX: f32 = 2.0;
 const BAR_TOP_GAP_PX: f32 = 4.0;
@@ -40,6 +43,7 @@ const WAVEFORM_HALF_LIFE: f32 = 0.111;
 
 type SeekHandler = Rc<dyn Fn(f64, &mut Window, &mut App)>;
 type ControlHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+type VolumeHandler = Rc<dyn Fn(f64, &mut Window, &mut App)>;
 
 #[derive(Default)]
 struct ProgressState {
@@ -109,10 +113,18 @@ pub struct MusicProgress {
   track: Option<Arc<MusicTrack>>,
   generation: u64,
   playing: bool,
+  volume: f64,
+  queue_open: bool,
+  settings_open: bool,
+  mode: PlaybackMode,
   on_seek: Option<SeekHandler>,
   on_previous: Option<ControlHandler>,
   on_play_pause: Option<ControlHandler>,
   on_next: Option<ControlHandler>,
+  on_queue: Option<ControlHandler>,
+  on_volume: Option<VolumeHandler>,
+  on_cycle_mode: Option<ControlHandler>,
+  on_toggle_settings: Option<ControlHandler>,
 }
 
 impl MusicProgress {
@@ -124,10 +136,18 @@ impl MusicProgress {
       track: None,
       generation: 0,
       playing: false,
+      volume: 100.0,
+      queue_open: false,
+      settings_open: false,
+      mode: PlaybackMode::default(),
       on_seek: None,
       on_previous: None,
       on_play_pause: None,
       on_next: None,
+      on_queue: None,
+      on_volume: None,
+      on_cycle_mode: None,
+      on_toggle_settings: None,
     }
   }
 
@@ -148,6 +168,30 @@ impl MusicProgress {
     self
   }
 
+  /// Current volume, 0..=100, shown by the volume control.
+  pub fn volume(mut self, volume: f64) -> Self {
+    self.volume = volume;
+    self
+  }
+
+  /// Whether the queue drawer is open, so the queue button reads as selected.
+  pub fn queue_open(mut self, open: bool) -> Self {
+    self.queue_open = open;
+    self
+  }
+
+  /// Playback order shown by the mode button.
+  pub fn mode(mut self, mode: PlaybackMode) -> Self {
+    self.mode = mode;
+    self
+  }
+
+  /// Whether the settings drawer is open, so its button reads as selected.
+  pub fn settings_open(mut self, open: bool) -> Self {
+    self.settings_open = open;
+    self
+  }
+
   pub fn on_seek(mut self, handler: impl Fn(f64, &mut Window, &mut App) + 'static) -> Self {
     self.on_seek = Some(Rc::new(handler));
     self
@@ -165,6 +209,26 @@ impl MusicProgress {
 
   pub fn on_next(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
     self.on_next = Some(Rc::new(handler));
+    self
+  }
+
+  pub fn on_toggle_queue(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+    self.on_queue = Some(Rc::new(handler));
+    self
+  }
+
+  pub fn on_volume(mut self, handler: impl Fn(f64, &mut Window, &mut App) + 'static) -> Self {
+    self.on_volume = Some(Rc::new(handler));
+    self
+  }
+
+  pub fn on_cycle_mode(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+    self.on_cycle_mode = Some(Rc::new(handler));
+    self
+  }
+
+  pub fn on_toggle_settings(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+    self.on_toggle_settings = Some(Rc::new(handler));
     self
   }
 }
@@ -223,6 +287,16 @@ impl RenderOnce for MusicProgress {
     let previous_handler = self.on_previous.clone();
     let play_pause_handler = self.on_play_pause.clone();
     let next_handler = self.on_next.clone();
+    let queue_handler = self.on_queue.clone();
+    let queue_open = self.queue_open;
+    let mode_handler = self.on_cycle_mode.clone();
+    let mode = self.mode;
+    let settings_handler = self.on_toggle_settings.clone();
+    let settings_open = self.settings_open;
+    let volume_handler = self
+      .on_volume
+      .clone()
+      .unwrap_or_else(|| Rc::new(|_, _, _| {}));
     let play_icon = if self.playing {
       IconName::Pause
     } else {
@@ -230,7 +304,7 @@ impl RenderOnce for MusicProgress {
     };
     let previous_button = Button::new(format!("music-progress-previous-{}", self.id))
       .flat()
-      .large()
+      .medium()
       .icon(Icon::new(IconName::Previous))
       .on_click(move |_, window, cx| {
         if let Some(handler) = previous_handler.as_ref() {
@@ -239,7 +313,7 @@ impl RenderOnce for MusicProgress {
       });
     let play_pause_button = Button::new(format!("music-progress-play-{}", self.id))
       .flat()
-      .large()
+      .medium()
       .icon(Icon::new(play_icon))
       .on_click(move |_, window, cx| {
         if let Some(handler) = play_pause_handler.as_ref() {
@@ -248,13 +322,52 @@ impl RenderOnce for MusicProgress {
       });
     let next_button = Button::new(format!("music-progress-next-{}", self.id))
       .flat()
-      .large()
+      .medium()
       .icon(Icon::new(IconName::Next))
       .on_click(move |_, window, cx| {
         if let Some(handler) = next_handler.as_ref() {
           handler(window, cx);
         }
       });
+    let queue_button = Button::new(format!("music-progress-queue-{}", self.id))
+      .flat()
+      .medium()
+      .selected(queue_open)
+      .icon(Icon::new(IconName::List))
+      .on_click(move |_, window, cx| {
+        if let Some(handler) = queue_handler.as_ref() {
+          handler(window, cx);
+        }
+      });
+    let mode_button = Button::new(format!("music-progress-mode-{}", self.id))
+      .flat()
+      .medium()
+      .selected(mode != PlaybackMode::Sequential)
+      .icon(Icon::new(mode_icon(mode)))
+      .on_click(move |_, window, cx| {
+        if let Some(handler) = mode_handler.as_ref() {
+          handler(window, cx);
+        }
+      });
+    let settings_button = Button::new(format!("music-progress-settings-{}", self.id))
+      .flat()
+      .medium()
+      .selected(settings_open)
+      .icon(Icon::new(IconName::Settings))
+      .on_click(move |_, window, cx| {
+        if let Some(handler) = settings_handler.as_ref() {
+          handler(window, cx);
+        }
+      });
+    let volume = volume_control(
+      window,
+      cx,
+      VolumeControlProps {
+        id: self.id.clone(),
+        volume: self.volume,
+        on_volume: volume_handler,
+      },
+    );
 
     let state_for_paint = state.clone();
     let state_for_down = state.clone();
@@ -293,9 +406,29 @@ impl RenderOnce for MusicProgress {
               .flex_row()
               .items_center()
               .gap(rems(0.25))
+              .child(queue_button)
+              .child(mode_button)
+              .child(
+                h_flex()
+                  .justify_center()
+                  .items_center()
+                  .h(Size::Medium.component_height())
+                  .w(Size::Medium.component_height())
+                  .child(Divider::vertical().h(Size::Medium.em(1.0))),
+              )
               .child(previous_button)
               .child(play_pause_button)
-              .child(next_button),
+              .child(next_button)
+              .child(
+                h_flex()
+                  .justify_center()
+                  .items_center()
+                  .h(Size::Medium.component_height())
+                  .w(Size::Medium.component_height())
+                  .child(Divider::vertical().h(Size::Medium.em(1.0))),
+              )
+              .child(volume)
+              .child(settings_button),
           )
           .child(
             div().flex_1().flex().justify_end().child(
@@ -311,7 +444,7 @@ impl RenderOnce for MusicProgress {
           .id(self.id.clone())
           .relative()
           .w_full()
-          .h(rems(2.5))
+          .h(rems(Size::Medium.container_height().0))
           .cursor_pointer()
           .on_mouse_down(
             MouseButton::Left,
@@ -383,6 +516,16 @@ impl RenderOnce for MusicProgress {
   }
 }
 
+/// Icon for the current playback order.
+fn mode_icon(mode: PlaybackMode) -> IconName {
+  match mode {
+    PlaybackMode::Sequential => IconName::ArrowRepeatAll,
+    PlaybackMode::Random => IconName::ArrowShuffle,
+    PlaybackMode::RepeatOne => IconName::ArrowRepeat1,
+    PlaybackMode::Reverse => IconName::ArrowCounterclockwise,
+  }
+}
+
 /// Paints only the bottom 2px rail, for the auto-hidden video chrome.
 pub fn progress_rail(cx: &App, position: f64, duration: f64) -> impl IntoElement {
   let colors = RailColors {
@@ -396,7 +539,7 @@ pub fn progress_rail(cx: &App, position: f64, duration: f64) -> impl IntoElement
     move |bounds, _, window, _| paint_rail(bounds, actual, None, colors, window),
   )
   .w_full()
-  .h(px(RAIL_HEIGHT_PX))
+  .h(px(RAIL_PX))
 }
 
 fn percentage(value: f64, duration: f64) -> f32 {
@@ -544,8 +687,8 @@ fn paint_waveform(
 ) {
   let width: f32 = bounds.size.width.into();
   let height: f32 = bounds.size.height.into();
-  let bar_area = (height - RAIL_HEIGHT_PX - BAR_TOP_GAP_PX - BAR_BOTTOM_GAP_PX).max(0.0);
-  let bar_bottom = height - RAIL_HEIGHT_PX - BAR_BOTTOM_GAP_PX;
+  let bar_area = (height - RAIL_PX - BAR_TOP_GAP_PX - BAR_BOTTOM_GAP_PX).max(0.0);
+  let bar_bottom = height - RAIL_PX - BAR_BOTTOM_GAP_PX;
   if width <= 0.0 || bar_area <= 0.0 {
     return;
   }
@@ -601,15 +744,12 @@ fn paint_rail(
   if width <= 0.0 || height <= 0.0 {
     return;
   }
-  let y = bounds.origin.y + px(height - RAIL_HEIGHT_PX);
-  let radius = px(RAIL_HEIGHT_PX * 0.5);
+  let y = bounds.origin.y + px(height - RAIL_PX);
+  let radius = px(RAIL_PX * 0.5);
 
   paint_quad(
     window,
-    Bounds::new(
-      point(bounds.origin.x, y),
-      size(px(width), px(RAIL_HEIGHT_PX)),
-    ),
+    Bounds::new(point(bounds.origin.x, y), size(px(width), px(RAIL_PX))),
     colors.track,
     Corners::all(radius),
   );
@@ -642,7 +782,7 @@ fn paint_rail(
       window,
       Bounds::new(
         point(bounds.origin.x + px(x0), y),
-        size(px(x1 - x0), px(RAIL_HEIGHT_PX)),
+        size(px(x1 - x0), px(RAIL_PX)),
       ),
       color,
       corners,

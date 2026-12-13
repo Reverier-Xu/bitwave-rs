@@ -6,24 +6,18 @@
 //! background executor, not in real time, and it does not try to be a metering
 //! or loudness implementation.
 
-use std::{
-  fs::File,
-  path::Path,
-  sync::Arc,
-  time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use symphonia::core::{
   codecs::{audio::AudioDecoderOptions, registry::CodecRegistry},
   common::Tier,
   errors::Error as SymphoniaError,
-  formats::{FormatOptions, TrackType, probe::Hint},
-  io::MediaSourceStream,
-  meta::{MetadataOptions, StandardVisualKey},
+  formats::TrackType,
 };
 use symphonia_opus::OpusDecoder;
-use woocraft::gpui::RenderImage;
+
+use crate::probe::Container;
 
 /// One normalized envelope point per whole second of the decoded audio.
 #[derive(Clone, Default)]
@@ -32,8 +26,6 @@ pub struct MusicTrack {
   pub duration: Duration,
   /// Normalized RMS values in `0.0..=1.0`, one per second.
   pub points: Vec<f32>,
-  /// Embedded front-cover artwork, when the container carries one.
-  pub cover: Option<Arc<RenderImage>>,
 }
 
 impl MusicTrack {
@@ -62,53 +54,42 @@ impl MusicTrack {
 /// How often a growing envelope is handed to the progress callback.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 
-/// Decodes `path` and invokes `on_progress` with an envelope snapshot
-/// roughly every [`PROGRESS_INTERVAL`] while the rest of the file is decoded.
+/// Decodes the packets of an open `container` and invokes `on_progress` with an
+/// envelope snapshot roughly every [`PROGRESS_INTERVAL`].
 ///
 /// Partial snapshots carry the container's total duration when Symphonia knows
-/// it; their `points` only cover the seconds decoded so far. The returned track
-/// is the complete one.
-pub fn analyze_with_progress(
-  path: &Path, mut on_progress: impl FnMut(MusicTrack),
-) -> Result<MusicTrack> {
-  let file =
-    File::open(path).with_context(|| format!("failed to open media file {}", path.display()))?;
-  let source = MediaSourceStream::new(Box::new(file), Default::default());
-
-  let mut hint = Hint::new();
-  if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
-    hint.with_extension(extension);
-  }
-
-  let mut format = symphonia::default::get_probe()
-    .probe(
-      &hint,
-      source,
-      FormatOptions::default(),
-      MetadataOptions::default(),
-    )
-    .context("unsupported media format")?;
-
-  // Pull the front cover out before decoding starts; partial envelope
-  // snapshots carry the same `Arc` so the sidebar can show artwork while the
-  // rest of the file is still being analysed.
-  let cover = extract_cover(&mut format);
-
-  let track = format
-    .default_track(TrackType::Audio)
-    .ok_or_else(|| anyhow!("the media has no audio track"))?;
-  let track_id = track.id;
-  let total_duration = track
-    .time_base
-    .zip(track.duration)
-    .and_then(|(time_base, duration)| time_base.calc_duration(duration))
-    .map(|time| Duration::from_secs_f64(time.as_secs_f64().max(0.0)))
-    .filter(|duration| !duration.is_zero());
-  let codec_params = track
-    .codec_params
-    .as_ref()
-    .and_then(|params| params.audio())
-    .ok_or_else(|| anyhow!("the audio track has no codec parameters"))?;
+/// it; their `points` only cover the seconds decoded so far. `on_progress`
+/// returns `false` when nobody is listening any more, which aborts the decode
+/// within one report interval: the result is then `Ok(None)`. `Ok(Some(track))`
+/// is the complete envelope.
+///
+/// The caller owns the container: it is the same reader the metadata came from,
+/// and it is left positioned at the end of the packet stream.
+pub fn analyze(
+  container: &mut Container, mut on_progress: impl FnMut(MusicTrack) -> bool,
+) -> Result<Option<MusicTrack>> {
+  // `default_track` lends a reference tied to the format reader, and the decode
+  // loop needs the reader again for every packet: copy what the loop needs out
+  // of the track before it starts.
+  let (track_id, total_duration, codec_params) = {
+    let track = container
+      .format()
+      .default_track(TrackType::Audio)
+      .ok_or_else(|| anyhow!("the media has no audio track"))?;
+    let total_duration = track
+      .time_base
+      .zip(track.duration)
+      .and_then(|(time_base, duration)| time_base.calc_duration(duration))
+      .map(|time| Duration::from_secs_f64(time.as_secs_f64().max(0.0)))
+      .filter(|duration| !duration.is_zero());
+    let codec_params = track
+      .codec_params
+      .as_ref()
+      .and_then(|params| params.audio())
+      .cloned()
+      .ok_or_else(|| anyhow!("the audio track has no codec parameters"))?;
+    (track.id, total_duration, codec_params)
+  };
 
   let mut codecs = CodecRegistry::new();
   symphonia::default::register_enabled_codecs(&mut codecs);
@@ -116,7 +97,7 @@ pub fn analyze_with_progress(
   // gap at the fallback tier, so a future first-party decoder can supersede it.
   codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
   let mut decoder = codecs
-    .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
+    .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
     .context("unsupported audio codec")?;
 
   let mut sum_squares: Vec<f64> = Vec::new();
@@ -128,7 +109,7 @@ pub fn analyze_with_progress(
   let mut last_emitted_len = 0usize;
 
   loop {
-    let packet = match format.next_packet() {
+    let packet = match container.format().next_packet() {
       Ok(Some(packet)) => packet,
       Ok(None) => break,
       Err(SymphoniaError::ResetRequired) => break,
@@ -170,12 +151,13 @@ pub fn analyze_with_progress(
 
     if sum_squares.len() > last_emitted_len && last_emit.elapsed() >= PROGRESS_INTERVAL {
       let decoded = Duration::from_secs_f64(frames_seen as f64 / f64::from(sample_rate));
-      on_progress(snapshot(
+      if !on_progress(snapshot(
         &sum_squares,
         &sample_counts,
         total_duration.unwrap_or(decoded),
-        cover.clone(),
-      ));
+      )) {
+        return Ok(None);
+      }
       last_emit = Instant::now();
       last_emitted_len = sum_squares.len();
     }
@@ -186,49 +168,20 @@ pub fn analyze_with_progress(
   }
 
   let decoded = Duration::from_secs_f64(frames_seen as f64 / f64::from(sample_rate));
-  // A container whose artwork lives at the end of the file only has it in the
-  // metadata log after the packet pass.
-  let cover = cover.or_else(|| extract_cover(&mut format));
   let track = snapshot(
     &sum_squares,
     &sample_counts,
     total_duration.unwrap_or(decoded),
-    cover,
   );
   if track.points.len() > last_emitted_len {
-    on_progress(track.clone());
+    // Completion is decided below: a receiver dropping on this last report does
+    // not turn a finished decode into a cancellation.
+    let _ = on_progress(track.clone());
   }
-  Ok(track)
+  Ok(Some(track))
 }
 
-fn extract_cover(
-  format: &mut Box<dyn symphonia::core::formats::FormatReader>,
-) -> Option<Arc<RenderImage>> {
-  let bytes = {
-    let mut metadata = format.metadata();
-    let revision = metadata.skip_to_latest()?;
-    revision
-      .media
-      .visuals
-      .iter()
-      .find(|visual| visual.usage == Some(StandardVisualKey::FrontCover))
-      .or_else(|| revision.media.visuals.first())
-      .map(|visual| visual.data.to_vec())?
-  };
-  let image = image::load_from_memory(&bytes).ok()?;
-  let mut rgba = image.to_rgba8();
-  // `RenderImage` stores pixels in BGRA order, while the image crate hands
-  // back RGBA. Swap red and blue before handing the frame to gpui; otherwise
-  // every embedded cover renders with its red and blue channels exchanged.
-  for pixel in rgba.pixels_mut() {
-    pixel.0.swap(0, 2);
-  }
-  Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
-}
-
-fn snapshot(
-  sum_squares: &[f64], sample_counts: &[u32], duration: Duration, cover: Option<Arc<RenderImage>>,
-) -> MusicTrack {
+fn snapshot(sum_squares: &[f64], sample_counts: &[u32], duration: Duration) -> MusicTrack {
   let mut points: Vec<f32> = sum_squares
     .iter()
     .zip(sample_counts.iter())
@@ -248,11 +201,7 @@ fn snapshot(
     }
   }
 
-  MusicTrack {
-    duration,
-    points,
-    cover,
-  }
+  MusicTrack { duration, points }
 }
 
 #[cfg(test)]
@@ -264,7 +213,6 @@ mod tests {
     let track = MusicTrack {
       duration: Duration::from_secs(4),
       points: vec![0.0, 0.5, 1.0, 0.5],
-      cover: None,
     };
     assert_eq!(track.average_between(2.0, 3.0), 1.0);
     assert_eq!(track.average_between(0.0, 3.0), 0.5);
@@ -275,7 +223,6 @@ mod tests {
     let track = MusicTrack {
       duration: Duration::from_secs(2),
       points: vec![0.2, 0.8],
-      cover: None,
     };
     assert_eq!(track.average_between(0.4, 0.6), 0.2);
     assert_eq!(track.average_between(1.4, 1.6), 0.8);
@@ -324,8 +271,14 @@ mod tests {
     file.write_all(&wav).expect("write wav");
     drop(file);
 
+    let mut container = Container::open(&path).expect("open generated wav");
     let mut updates = 0;
-    let track = analyze_with_progress(&path, |_| updates += 1).expect("analyze generated wav");
+    let track = analyze(&mut container, |_| {
+      updates += 1;
+      true
+    })
+    .expect("analyze generated wav")
+    .expect("analysis completed");
     let _ = fs::remove_file(&path);
 
     assert!(updates >= 1);

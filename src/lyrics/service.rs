@@ -15,6 +15,9 @@ pub enum LyricsState {
   Ready(Arc<Lyrics>),
   /// Providers were tried and none produced lyrics.
   Empty,
+  /// At least one provider could not be consulted; the message is what the UI
+  /// shows under the failure heading.
+  Failed(String),
 }
 
 impl LyricsState {
@@ -23,10 +26,6 @@ impl LyricsState {
       Self::Ready(lyrics) => Some(lyrics),
       _ => None,
     }
-  }
-
-  pub fn is_loading(&self) -> bool {
-    matches!(self, Self::Loading)
   }
 }
 
@@ -81,17 +80,17 @@ impl LyricsSession {
             return;
           }
           this.state = match found {
-            Some(lyrics) => LyricsState::Ready(Arc::new(lyrics)),
-            None => LyricsState::Empty,
+            Ok(Some(lyrics)) => LyricsState::Ready(Arc::new(lyrics)),
+            Ok(None) => LyricsState::Empty,
+            Err(error) => {
+              tracing::warn!(%error, "lyrics lookup failed");
+              LyricsState::Failed(error.to_string())
+            }
           };
           cx.notify();
         })
         .ok();
     })
     .detach();
-  }
-
-  pub fn clear(&mut self, cx: &mut Context<Self>) {
-    self.request(None, cx);
   }
 }

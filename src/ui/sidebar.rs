@@ -8,14 +8,15 @@ use std::{rc::Rc, sync::Arc};
 
 use woocraft::{
   ActiveTheme, Button, ButtonVariants as _, Icon, IconLabel, IconName, Scroll, Selectable as _,
-  Sizable, Size, StyleSized as _, StyledExt as _,
+  Sizable, Size, Spinner, StyleSized as _, StyledExt as _,
   gpui::{
     App, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, RenderImage,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img, rems,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
+    prelude::FluentBuilder as _, rems,
   },
 };
 
-use crate::i18n;
+use crate::{i18n, ui};
 
 /// Expanded sidebar width. The root view animates this down to zero when the
 /// sidebar is hidden.
@@ -74,6 +75,8 @@ pub struct SidebarProps {
   pub active_playlist: Option<u64>,
   pub playlists: Vec<SidebarPlaylist>,
   pub now_playing: NowPlaying,
+  /// Background catalog work is running; the library entry shows a spinner.
+  pub busy: bool,
   pub on_action: SidebarActionHandler,
 }
 
@@ -161,18 +164,40 @@ pub fn sidebar(cx: &App, props: SidebarProps) -> impl IntoElement {
     .flex_shrink_0()
     .bg(theme.background)
     .container_padding(size)
-    .pt(rems(size.container_height().0 + size.container_py().0))
+    // The sidebar content starts one container gap below the title bar.
+    .pt(rems(
+      ui::title_bar_height() + Size::Medium.container_gap().0,
+    ))
     .container_gap(size)
     .child(
-      Button::new("sidebar-library")
-        .flat()
-        .medium()
-        .expand(true)
-        .selected(props.active_page == Page::Library)
-        .icon(Icon::new(IconName::Library))
-        .label(i18n::t("sidebar.library"))
-        .on_click(move |_, window, cx| {
-          library_action(SidebarAction::Page(Page::Library), window, cx);
+      div()
+        .relative()
+        .w_full()
+        .child(
+          Button::new("sidebar-library")
+            .flat()
+            .medium()
+            .expand(true)
+            .selected(props.active_page == Page::Library)
+            .icon(Icon::new(IconName::Library))
+            .label(i18n::t("sidebar.library"))
+            .on_click(move |_, window, cx| {
+              library_action(SidebarAction::Page(Page::Library), window, cx);
+            }),
+        )
+        // Activity rides on the library row instead of floating between the
+        // navigation and the playlist list.
+        .when(props.busy, |this| {
+          this.child(
+            div()
+              .absolute()
+              .right(Size::Medium.component_px())
+              .top_0()
+              .bottom_0()
+              .flex()
+              .items_center()
+              .child(Spinner::new().small().color(theme.muted_foreground)),
+          )
         }),
     )
     .child(playlists_header)
